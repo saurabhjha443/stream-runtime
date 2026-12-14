@@ -109,3 +109,9 @@ where
     });
     Sse::new(stream)
 }
+
+// Compiles the code in the repository README as part of `cargo test`, so the
+// quick start cannot silently go stale.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct ReadmeDoctests;

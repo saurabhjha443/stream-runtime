@@ -305,6 +305,9 @@ impl<T: Event> Shared<T> {
         size: usize,
         key: Option<u64>,
     ) -> Result<(), SendError<T>> {
+        // Waiting senders line up here; a Tokio mutex hands out turns in
+        // arrival order. The turn is held (as `_turn`) until this function
+        // returns. `select!` gives up the wait if the stream is cancelled.
         let _turn = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(self.rejection(item)),
