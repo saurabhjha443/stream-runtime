@@ -93,6 +93,9 @@ struct Inner<T> {
     /// When the stream was first cancelled: the start of the grace period.
     cancelled_at: Option<tokio::time::Instant>,
     forced: bool,
+    /// Set when an explicit cancel discarded events after the producer had
+    /// already finished. The reader must not be told the stream was complete.
+    truncated: Option<CancelReason>,
     /// The producer side is finished; sends return `Closed`.
     sends_closed: bool,
     /// The buffer was discarded on cancellation; the consumer sees the end.
@@ -146,6 +149,7 @@ impl<T: Event> Shared<T> {
                 cause: None,
                 cancelled_at: None,
                 forced: false,
+                truncated: None,
                 sends_closed: false,
                 discarded: false,
                 consumer_gone: false,
@@ -429,6 +433,14 @@ impl<T: Event> Shared<T> {
     pub(crate) fn cancel_with(&self, cause: Cause) {
         let (waker, discarded) = {
             let mut g = self.lock();
+            // The producer's ending is already recorded and stays. But if this
+            // cancel throws away events the reader had not seen, note it for
+            // the reader.
+            if let Cause::Cancelled(reason) = &cause {
+                if g.sends_closed && !g.discarded && !g.queue.is_empty() {
+                    g.truncated = Some(reason.clone());
+                }
+            }
             if g.cause.is_none() {
                 g.cause = Some(cause);
             }
@@ -486,8 +498,26 @@ impl<T: Event> Shared<T> {
         self.lock().state
     }
 
+    /// The stream's record: how it ended, decided by the first cause.
     pub(crate) fn termination(&self) -> Termination {
+        self.snapshot(&self.lock())
+    }
+
+    /// What the consumer is told. It differs from the record only when an
+    /// explicit cancel cut off events after the producer had finished.
+    pub(crate) fn reader_termination(&self) -> Termination {
         let g = self.lock();
+        let mut t = self.snapshot(&g);
+        if let Some(reason) = &g.truncated {
+            t.reason = Reason::Cancelled {
+                reason: reason.clone(),
+                forced: false,
+            };
+        }
+        t
+    }
+
+    fn snapshot(&self, g: &Inner<T>) -> Termination {
         Termination {
             id: self.id,
             reason: g

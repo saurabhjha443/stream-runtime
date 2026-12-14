@@ -52,17 +52,17 @@ impl<T: Event> Consumer<T> {
         let shared = &self.shared;
         match std::future::poll_fn(|cx| shared.poll_recv(cx)).await {
             Some(item) => Next::Item(item),
-            None => Next::End(shared.termination()),
+            None => Next::End(shared.reader_termination()),
         }
     }
 
-    /// The termination record, once this consumer has seen the end of the
-    /// stream.
+    /// How the stream ended for this consumer, once it has seen the end. Same
+    /// value as the one in [`Next::End`].
     #[must_use]
     pub fn termination(&self) -> Option<Termination> {
         self.shared
             .consumer_ended()
-            .then(|| self.shared.termination())
+            .then(|| self.shared.reader_termination())
     }
 
     /// Cancels the stream with an explicit reason. A plain drop records

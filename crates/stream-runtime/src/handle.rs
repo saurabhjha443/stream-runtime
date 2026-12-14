@@ -39,7 +39,9 @@ impl StreamHandle {
 
     /// Cancels the stream. The buffer is discarded, the consumer sees the end
     /// at once, and the producer's sends return `Cancelled`. If the stream
-    /// already has a recorded reason, that reason stands.
+    /// already has a recorded reason, that reason stands; if unread events are
+    /// discarded, the consumer is still told the stream was cancelled (see
+    /// [`Next::End`](crate::Next::End)).
     pub fn cancel(&self, reason: impl Into<CancelReason>) {
         self.ctl.cancel(reason.into());
     }
