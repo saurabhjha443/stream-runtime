@@ -39,12 +39,20 @@
 //! data: completed
 //! ```
 //!
+//! # Line breaks
+//!
+//! Axum splits `data` on line breaks, so event text cannot inject extra SSE
+//! fields. A Windows-style `\r\n` reaches the client as two line breaks; if
+//! that matters, replace it with `\n` in your mapping function.
+//!
 //! # Server shutdown
 //!
 //! A long SSE response keeps a connection open, so call
 //! [`StreamRuntime::shutdown`](stream_runtime::StreamRuntime::shutdown) from
 //! your graceful-shutdown signal. Each open response then receives
-//! `event: end` with `data: shutdown` and closes.
+//! `event: end` with `data: shutdown` and closes. A client that has stopped
+//! reading keeps its TCP connection open even though its stream has ended, so
+//! give your server's graceful shutdown its own time limit too.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
