@@ -6,6 +6,7 @@
 //! observer callbacks), so a panic in user code cannot poison it.
 
 use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -429,7 +430,11 @@ impl<T: Event> Shared<T> {
         self.cancel.cancel();
         self.space.notify_waiters();
         // Free memory now, at disconnect, not at the end of the grace period.
-        drop(discarded);
+        // An event's destructor is user code: if it panics, the stream must
+        // still be woken and terminated.
+        if std::panic::catch_unwind(AssertUnwindSafe(move || drop(discarded))).is_err() {
+            tracing::warn!(stream = %self.id, "destructor of a discarded event panicked");
+        }
         wake(waker);
         self.maybe_publish_channel();
     }

@@ -49,6 +49,27 @@ impl Drop for PanicOnDrop {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn panicking_destructor_at_hard_stop_still_runs_the_finalizer() {
+    let rt = StreamRuntime::new();
+    let finalized = Arc::new(AtomicBool::new(false));
+    let flag = finalized.clone();
+    let (consumer, handle) = rt
+        .stream::<Chunk>()
+        .grace(Duration::from_millis(10))
+        .finalizer(move |_t| async move { flag.store(true, Ordering::SeqCst) })
+        .spawn(|_tx| async move {
+            let _guard = PanicOnDrop;
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+    tokio::task::yield_now().await;
+    drop(consumer);
+    let t = handle.terminated().await;
+    assert!(matches!(t.reason, Reason::ConsumerDropped { forced: true }));
+    assert!(finalized.load(Ordering::SeqCst), "finalizer was skipped");
+}
+
 /// Counts how many are alive.
 struct Alive(Arc<AtomicUsize>);
 impl Alive {
@@ -61,4 +82,37 @@ impl Drop for Alive {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn panicking_event_destructor_during_shutdown_still_finalizes() {
+    struct Bomb;
+    impl Event for Bomb {
+        fn size(&self) -> usize {
+            1
+        }
+    }
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("event destructor exploded");
+        }
+    }
+    let rt = StreamRuntime::new();
+    let finalized = Arc::new(AtomicBool::new(false));
+    let flag = finalized.clone();
+    let (_consumer, handle) = rt
+        .stream::<Bomb>()
+        .finalizer(move |_t| async move { flag.store(true, Ordering::SeqCst) })
+        .spawn(|tx| async move {
+            let _ = tx.send(Bomb).await;
+            tx.cancelled().await;
+            Ok(())
+        });
+    tokio::task::yield_now().await;
+    rt.shutdown(Duration::from_secs(1)).await;
+    assert!(matches!(
+        handle.terminated().await.reason,
+        Reason::Shutdown { .. }
+    ));
+    assert!(finalized.load(Ordering::SeqCst), "finalizer was skipped");
 }

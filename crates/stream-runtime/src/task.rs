@@ -153,14 +153,15 @@ where
     };
 
     // 1. Race the producer against the two-stage cancel.
-    let exit = {
-        let run = AssertUnwindSafe(producer).catch_unwind();
-        tokio::select! {
-            biased;
-            result = run => Exit::Returned(result),
-            () = hard_stop(&shared, &force, grace) => Exit::HardStopped,
-        }
+    let mut run = Box::pin(AssertUnwindSafe(producer).catch_unwind());
+    let exit = tokio::select! {
+        biased;
+        result = &mut run => Exit::Returned(result),
+        () = hard_stop(&shared, &force, grace) => Exit::HardStopped,
     };
+    // At the hard stop, dropping the unfinished producer runs its
+    // destructors. A panic there must not skip the cleanup below.
+    drop_catching(&shared, run);
 
     // 2. Record the first cause and close the send side.
     //
@@ -199,12 +200,13 @@ where
     shared.set_state(State::Finalizing);
     if let Some(finalizer) = finalizer {
         let t = shared.termination();
-        let run = AssertUnwindSafe(async move { finalizer(t).await }).catch_unwind();
-        let failure = match tokio::time::timeout(finalizer_timeout, run).await {
+        let mut run = Box::pin(AssertUnwindSafe(async move { finalizer(t).await }).catch_unwind());
+        let failure = match tokio::time::timeout(finalizer_timeout, &mut run).await {
             Ok(Ok(())) => None,
             Ok(Err(_)) => Some(FinalizerFailure::Panicked),
             Err(_) => Some(FinalizerFailure::TimedOut),
         };
+        drop_catching(&shared, run);
         if let Some(failure) = failure {
             tracing::warn!(stream = %shared.id, ?failure, "stream finalizer failed");
             shared.observer.finalizer_failed(shared.id, failure);
@@ -227,6 +229,14 @@ async fn hard_stop<T: Event>(shared: &Shared<T>, force: &CancellationToken, grac
     tokio::select! {
         () = tokio::time::sleep(grace) => {}
         () = force.cancelled() => {}
+    }
+}
+
+/// Drops `value`, logging instead of unwinding if its destructor panics.
+fn drop_catching<T: Event, V>(shared: &Shared<T>, value: V) {
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(move || drop(value))) {
+        tracing::warn!(stream = %shared.id, panic = %panic_message(&*payload),
+            "destructor panicked while stopping a stream");
     }
 }
 
