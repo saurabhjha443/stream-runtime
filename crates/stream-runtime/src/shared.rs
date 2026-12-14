@@ -86,6 +86,8 @@ struct Inner<T> {
     waker: Option<Waker>,
     state: State,
     cause: Option<Cause>,
+    /// When the stream was first cancelled: the start of the grace period.
+    cancelled_at: Option<tokio::time::Instant>,
     forced: bool,
     /// The producer side is finished; sends return `Closed`.
     sends_closed: bool,
@@ -137,6 +139,7 @@ impl<T: Event> Shared<T> {
                 waker: None,
                 state: State::Running,
                 cause: None,
+                cancelled_at: None,
                 forced: false,
                 sends_closed: false,
                 discarded: false,
@@ -406,6 +409,7 @@ impl<T: Event> Shared<T> {
             if g.cause.is_none() {
                 g.cause = Some(cause);
             }
+            g.cancelled_at.get_or_insert_with(tokio::time::Instant::now);
             g.discarded = true;
             g.stats.undelivered += g.queue.len() as u64;
             g.bytes = 0;
@@ -441,6 +445,10 @@ impl<T: Event> Shared<T> {
         self.space.notify_one();
         wake(waker);
         self.maybe_publish_channel();
+    }
+
+    pub(crate) fn cancelled_at(&self) -> Option<tokio::time::Instant> {
+        self.lock().cancelled_at
     }
 
     pub(crate) fn set_state(&self, state: State) {

@@ -93,3 +93,49 @@ async fn shutdown_is_idempotent_and_reports_zero_streams_second_time() {
     let second = rt.shutdown(Duration::from_secs(1)).await;
     assert_eq!(second.streams, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_deadline_also_cuts_short_waiting_for_children() {
+    let rt = StreamRuntime::new();
+    // The producer stops politely; its child never does.
+    let (_consumer, _handle) =
+        rt.stream::<Chunk>()
+            .grace(Duration::from_secs(60))
+            .spawn(|tx| async move {
+                tx.spawn(std::future::pending::<()>());
+                tx.cancelled().await;
+                Ok(())
+            });
+    tokio::task::yield_now().await;
+
+    let started = tokio::time::Instant::now();
+    let report = rt.shutdown(Duration::from_millis(100)).await;
+    assert!(report.forced);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn dropping_the_tokio_runtime_records_runtime_dropped() {
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt = StreamRuntime::new();
+    let (_consumer, handle) = tokio_rt.block_on(async {
+        let pair = rt.stream::<Chunk>().spawn(|_tx| async move {
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        tokio::task::yield_now().await;
+        pair
+    });
+
+    drop(tokio_rt);
+
+    let t = handle.termination().expect("the drop guard publishes");
+    assert!(matches!(t.reason, stream_runtime::Reason::RuntimeDropped));
+}

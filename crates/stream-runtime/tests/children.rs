@@ -58,3 +58,30 @@ async fn finished_children_do_not_block_completion() {
     assert!(matches!(consumer.recv().await, Next::Item(_)));
     assert!(handle.terminated().await.reason.is_completed());
 }
+
+#[tokio::test(start_paused = true)]
+async fn children_share_the_producers_grace_period() {
+    let rt = StreamRuntime::new();
+    let (consumer, handle) =
+        rt.stream::<Chunk>()
+            .grace(Duration::from_secs(10))
+            .spawn(|tx| async move {
+                tx.spawn(std::future::pending::<()>());
+                tx.cancelled().await;
+                // Uses most of the grace period before returning.
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                Ok(())
+            });
+    tokio::task::yield_now().await;
+
+    let started = tokio::time::Instant::now();
+    drop(consumer);
+    handle.terminated().await;
+    // The child is aborted at the hard stop, not one grace period after the
+    // producer returned.
+    assert!(
+        started.elapsed() < Duration::from_secs(11),
+        "{:?}",
+        started.elapsed()
+    );
+}

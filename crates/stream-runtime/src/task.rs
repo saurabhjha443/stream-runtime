@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -67,15 +68,20 @@ impl Children {
         handle
     }
 
-    /// Cancel, wait up to `grace` (unless `forced`), then abort what is left.
-    async fn shutdown(&self, grace: Duration, forced: bool) {
+    /// Cancel, wait for the children until `deadline` or until `force` is
+    /// cancelled, then abort what is left.
+    async fn shutdown(&self, deadline: Instant, grace: Duration, force: &CancellationToken) {
         self.token.cancel();
         self.tracker.close();
-        if !forced
-            && tokio::time::timeout(grace, self.tracker.wait())
-                .await
-                .is_ok()
-        {
+        // `biased` checks the branches top to bottom, so a forced shutdown
+        // wins over waiting.
+        let finished = tokio::select! {
+            biased;
+            () = force.cancelled() => false,
+            () = self.tracker.wait() => true,
+            () = tokio::time::sleep_until(deadline) => false,
+        };
+        if finished {
             self.aborts
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -179,9 +185,12 @@ where
     shared.close_sends(cause, forced);
 
     // 3. Stop children: cancel, grace, abort.
-    children
-        .shutdown(grace, forced || force.is_cancelled())
-        .await;
+    //
+    // A cancelled stream has one grace period, counted from the cancel signal
+    // and shared by the producer and its children. After a normal finish the
+    // children get a grace period starting now.
+    let grace_start = shared.cancelled_at().unwrap_or_else(Instant::now);
+    children.shutdown(grace_start + grace, grace, &force).await;
 
     // 4. Async cleanup, bounded by its own timeout; never changes the reason.
     shared.set_state(State::Finalizing);
