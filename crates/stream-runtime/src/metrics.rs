@@ -12,7 +12,8 @@ pub enum State {
     /// The producer is running and sends are accepted.
     Running,
     /// A cancel arrived. Sends return `Cancelled`, the buffer has been
-    /// discarded, and the producer has until the grace period ends to exit.
+    /// discarded, and the producer has until the grace period that applies
+    /// ends to exit.
     Cancelling,
     /// The producer has exited. The consumer drains what is left while child
     /// tasks are stopped.

@@ -145,6 +145,7 @@ pub(crate) struct DriveArgs<T: Event> {
     pub(crate) children: Arc<Children>,
     pub(crate) force: CancellationToken,
     pub(crate) grace: Duration,
+    pub(crate) disconnect_grace: Duration,
     pub(crate) finalizer: Option<Finalizer>,
     pub(crate) finalizer_timeout: Duration,
     /// Created before the task is spawned: Tokio can drop a task that never
@@ -163,6 +164,7 @@ where
         children,
         force,
         grace,
+        disconnect_grace,
         finalizer,
         finalizer_timeout,
         mut guard,
@@ -173,7 +175,7 @@ where
     let exit = tokio::select! {
         biased;
         result = &mut run => Exit::Returned(result),
-        () = hard_stop(&shared, &force, grace) => Exit::HardStopped,
+        () = hard_stop(&shared, &force, grace, disconnect_grace) => Exit::HardStopped,
     };
     // At the hard stop, dropping the unfinished producer runs its
     // destructors. A panic there must not skip the cleanup below.
@@ -209,8 +211,14 @@ where
     let grace_start = shared.cancelled_at().unwrap_or_else(Instant::now);
     // Subtract the time already used instead of computing `start + grace`,
     // which overflows (and panics) for huge values such as `Duration::MAX`.
-    let remaining = grace.saturating_sub(grace_start.elapsed());
-    children.shutdown(remaining, grace, &force).await;
+    let remaining = shared
+        .grace_for_cause(grace, disconnect_grace)
+        .saturating_sub(grace_start.elapsed());
+    // Aborted children still need a moment to be dropped, even when the grace
+    // period that applies is zero, so that wait is bounded separately.
+    children
+        .shutdown(remaining, grace.max(disconnect_grace), &force)
+        .await;
 
     // 4. Async cleanup, bounded by its own timeout; never changes the reason.
     shared.set_state(State::Finalizing);
@@ -235,13 +243,25 @@ where
     guard.armed = false;
 }
 
-/// Resolves `grace` after the stream is cancelled, or as soon as `force` is
-/// cancelled after that.
-async fn hard_stop<T: Event>(shared: &Shared<T>, force: &CancellationToken, grace: Duration) {
+/// Resolves one grace period after the stream is cancelled, or as soon as
+/// `force` is cancelled after that. Which period depends on the cause.
+async fn hard_stop<T: Event>(
+    shared: &Shared<T>,
+    force: &CancellationToken,
+    grace: Duration,
+    disconnect_grace: Duration,
+) {
     shared.cancel.cancelled().await;
     // No-op for the reason if the canceller already recorded one (consumer
     // drop, handle cancel); a bare token cancel means runtime shutdown.
     shared.cancel_with(Cause::Shutdown);
+    let grace = shared.grace_for_cause(grace, disconnect_grace);
+    // The producer is polled before this future, so even at zero it has had
+    // one chance to see the cancel and return. `sleep(ZERO)` would add up to
+    // a timer tick.
+    if grace.is_zero() {
+        return;
+    }
     tokio::select! {
         () = tokio::time::sleep(grace) => {}
         () = force.cancelled() => {}

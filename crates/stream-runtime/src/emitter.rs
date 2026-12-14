@@ -72,6 +72,10 @@ impl<T: Event> Emitter<T> {
 
     /// Runs `fut` until it completes (`Some`) or the stream is cancelled
     /// (`None`, and `fut` is dropped).
+    ///
+    /// Use it around every slow wait, such as an upstream request. A producer
+    /// that does not watch for cancellation is only stopped at the hard stop,
+    /// which on explicit cancel and shutdown is `grace` later.
     pub async fn run_until_cancelled<F: Future>(&self, fut: F) -> Option<F::Output> {
         tokio::select! {
             biased;
