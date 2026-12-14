@@ -1,0 +1,220 @@
+//! The per-stream task: runs the producer, enforces the grace period and
+//! cleans up in a fixed order.
+
+use std::any::Any;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures_util::FutureExt;
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::error::BoxError;
+use crate::event::Event;
+use crate::metrics::{FinalizerFailure, State};
+use crate::shared::{Cause, Shared};
+use crate::termination::Termination;
+
+pub(crate) type Finalizer =
+    Box<dyn FnOnce(Termination) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// Child tasks started through `Emitter::spawn`.
+pub(crate) struct Children {
+    tracker: TaskTracker,
+    token: CancellationToken,
+    aborts: Mutex<ChildList>,
+}
+
+struct ChildList {
+    handles: Vec<AbortHandle>,
+    closed: bool,
+}
+
+impl Children {
+    pub(crate) fn new(token: CancellationToken) -> Self {
+        Self {
+            tracker: TaskTracker::new(),
+            token,
+            aborts: Mutex::new(ChildList {
+                handles: Vec::new(),
+                closed: false,
+            }),
+        }
+    }
+
+    pub(crate) fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+
+    pub(crate) fn spawn<F>(&self, fut: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let handle = self.tracker.spawn(fut);
+        let mut list = self.aborts.lock().unwrap_or_else(PoisonError::into_inner);
+        if list.closed {
+            // Spawned after cleanup: it must not outlive the stream.
+            handle.abort();
+        } else {
+            list.handles.retain(|h| !h.is_finished());
+            list.handles.push(handle.abort_handle());
+        }
+        handle
+    }
+
+    /// Cancel, wait up to `grace` (unless `forced`), then abort what is left.
+    async fn shutdown(&self, grace: Duration, forced: bool) {
+        self.token.cancel();
+        self.tracker.close();
+        if !forced
+            && tokio::time::timeout(grace, self.tracker.wait())
+                .await
+                .is_ok()
+        {
+            self.aborts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closed = true;
+            return;
+        }
+        let handles = {
+            let mut list = self.aborts.lock().unwrap_or_else(PoisonError::into_inner);
+            list.closed = true;
+            std::mem::take(&mut list.handles)
+        };
+        for h in &handles {
+            h.abort();
+        }
+        // Aborted tasks finish at their next poll. A child stuck in blocking
+        // code cannot be interrupted, so do not wait on it forever.
+        let _ = tokio::time::timeout(grace, self.tracker.wait()).await;
+    }
+}
+
+enum Exit {
+    Returned(std::thread::Result<Result<(), BoxError>>),
+    HardStopped,
+}
+
+/// Records `RuntimeDropped` if the stream task is dropped before it finishes,
+/// which happens when the Tokio runtime shuts down under us.
+struct TaskGuard<T: Event> {
+    shared: Arc<Shared<T>>,
+    armed: bool,
+}
+
+impl<T: Event> Drop for TaskGuard<T> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.close_sends(Some(Cause::RuntimeDropped), true);
+            let t = self.shared.termination();
+            self.shared.publish(t);
+        }
+    }
+}
+
+pub(crate) struct DriveArgs<T: Event> {
+    pub(crate) shared: Arc<Shared<T>>,
+    pub(crate) children: Arc<Children>,
+    pub(crate) force: CancellationToken,
+    pub(crate) grace: Duration,
+    pub(crate) finalizer: Option<Finalizer>,
+    pub(crate) finalizer_timeout: Duration,
+}
+
+/// The body of the one task each managed stream owns.
+pub(crate) async fn drive<T, Fut>(args: DriveArgs<T>, producer: Fut)
+where
+    T: Event,
+    Fut: Future<Output = Result<(), BoxError>> + Send + 'static,
+{
+    let DriveArgs {
+        shared,
+        children,
+        force,
+        grace,
+        finalizer,
+        finalizer_timeout,
+    } = args;
+    let mut guard = TaskGuard {
+        shared: shared.clone(),
+        armed: true,
+    };
+
+    // 1. Race the producer against the two-stage cancel.
+    let exit = {
+        let run = AssertUnwindSafe(producer).catch_unwind();
+        tokio::select! {
+            biased;
+            result = run => Exit::Returned(result),
+            () = hard_stop(&shared, &force, grace) => Exit::HardStopped,
+        }
+    };
+
+    // 2. Record the first cause and close the send side.
+    let forced = matches!(exit, Exit::HardStopped);
+    let cause = match exit {
+        Exit::Returned(Ok(Ok(()))) => Some(Cause::Completed),
+        Exit::Returned(Ok(Err(e))) => Some(Cause::Failed(Arc::from(e))),
+        Exit::Returned(Err(payload)) => Some(Cause::Panicked(panic_message(&*payload))),
+        Exit::HardStopped => None,
+    };
+    if let Some(Cause::Panicked(msg)) = &cause {
+        tracing::warn!(stream = %shared.id, panic = %msg, "stream producer panicked");
+    }
+    shared.close_sends(cause, forced);
+
+    // 3. Stop children: cancel, grace, abort.
+    children
+        .shutdown(grace, forced || force.is_cancelled())
+        .await;
+
+    // 4. Async cleanup, bounded by its own timeout; never changes the reason.
+    shared.set_state(State::Finalizing);
+    if let Some(finalizer) = finalizer {
+        let t = shared.termination();
+        let run = AssertUnwindSafe(async move { finalizer(t).await }).catch_unwind();
+        let failure = match tokio::time::timeout(finalizer_timeout, run).await {
+            Ok(Ok(())) => None,
+            Ok(Err(_)) => Some(FinalizerFailure::Panicked),
+            Err(_) => Some(FinalizerFailure::TimedOut),
+        };
+        if let Some(failure) = failure {
+            tracing::warn!(stream = %shared.id, ?failure, "stream finalizer failed");
+            shared.observer.finalizer_failed(shared.id, failure);
+        }
+    }
+
+    // 5. Publish: wakes everyone waiting on `terminated()`.
+    let t = shared.termination();
+    shared.publish(t);
+    guard.armed = false;
+}
+
+/// Resolves `grace` after the stream is cancelled, or as soon as `force` is
+/// cancelled after that.
+async fn hard_stop<T: Event>(shared: &Shared<T>, force: &CancellationToken, grace: Duration) {
+    shared.cancel.cancelled().await;
+    // No-op for the reason if the canceller already recorded one (consumer
+    // drop, handle cancel); a bare token cancel means runtime shutdown.
+    shared.cancel_with(Cause::Shutdown);
+    tokio::select! {
+        () = tokio::time::sleep(grace) => {}
+        () = force.cancelled() => {}
+    }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}

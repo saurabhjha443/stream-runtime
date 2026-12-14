@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/stream-runtime", "crates/stream-runtime-axum"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://example.invalid/stream-runtime"
+publish = false
+
+[workspace.dependencies]
+stream-runtime = { path = "crates/stream-runtime", version = "0.1.0" }
+tokio = { version = "1.54", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
