@@ -17,7 +17,7 @@ async fn children_are_cancelled_then_aborted_with_the_stream() {
 
     let (consumer, handle) = rt
         .stream::<Chunk>()
-        .grace(Duration::from_millis(100))
+        .disconnect_grace(Duration::from_millis(100))
         .spawn(move |tx| async move {
             let child_token = tx.child_token();
             let flag = flag.clone();
@@ -62,16 +62,16 @@ async fn finished_children_do_not_block_completion() {
 #[tokio::test(start_paused = true)]
 async fn children_share_the_producers_grace_period() {
     let rt = StreamRuntime::new();
-    let (consumer, handle) =
-        rt.stream::<Chunk>()
-            .grace(Duration::from_secs(10))
-            .spawn(|tx| async move {
-                tx.spawn(std::future::pending::<()>());
-                tx.cancelled().await;
-                // Uses most of the grace period before returning.
-                tokio::time::sleep(Duration::from_secs(8)).await;
-                Ok(())
-            });
+    let (consumer, handle) = rt
+        .stream::<Chunk>()
+        .disconnect_grace(Duration::from_secs(10))
+        .spawn(|tx| async move {
+            tx.spawn(std::future::pending::<()>());
+            tx.cancelled().await;
+            // Uses most of the grace period before returning.
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            Ok(())
+        });
     tokio::task::yield_now().await;
 
     let started = tokio::time::Instant::now();

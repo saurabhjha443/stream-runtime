@@ -490,6 +490,14 @@ impl<T: Event> Shared<T> {
         self.lock().cancelled_at
     }
 
+    /// The grace period that applies, given why the stream is stopping.
+    pub(crate) fn grace_for_cause(&self, grace: Duration, disconnect: Duration) -> Duration {
+        match self.lock().cause {
+            Some(Cause::ConsumerDropped) => disconnect,
+            _ => grace,
+        }
+    }
+
     pub(crate) fn set_state(&self, state: State) {
         self.lock().state = state;
     }

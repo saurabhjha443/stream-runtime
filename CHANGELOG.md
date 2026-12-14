@@ -13,7 +13,9 @@ First release, 0.1.0, not yet published.
 
 - Managed producer task per stream, with buffers bounded by event count and bytes.
 - `Block`, `FailFast` and `Coalesce` delivery policies.
-- Cancellation when the consumer is dropped, with a grace period and hard stop.
+- Cancellation when the consumer is dropped. The producer is dropped at once
+  unless `disconnect_grace` is set.
+- A grace period (2 s by default) and hard stop for explicit cancel and shutdown.
 - One recorded termination reason per stream, plus finalizers and observer hooks.
 - Runtime-wide shutdown with a deadline.
 - `channel()` for callers who manage their own tasks.
