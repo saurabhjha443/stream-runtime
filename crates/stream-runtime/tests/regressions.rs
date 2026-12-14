@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::Chunk;
-use stream_runtime::{Event, Limits, Reason, StreamRuntime, channel};
+use stream_runtime::{Event, Limits, Next, Reason, StreamRuntime, channel};
 
 /// An event that claims an arbitrary size without allocating it.
 struct Claims(usize);
@@ -204,4 +204,66 @@ async fn abandoned_send_does_not_block_later_try_sends() {
     assert!(gave_up.is_err());
     assert!(matches!(rx.recv().await, stream_runtime::Next::Item(_)));
     tx.try_send(Chunk::new(1)).unwrap();
+}
+
+#[tokio::test]
+async fn cancel_that_discards_after_completion_is_not_reported_as_completed() {
+    let rt = StreamRuntime::new();
+    let (mut consumer, handle) = rt.stream::<Chunk>().spawn(|tx| async move {
+        for _ in 0..3 {
+            tx.send(Chunk::new(1)).await?;
+        }
+        Ok(())
+    });
+    assert!(handle.terminated().await.reason.is_completed());
+    assert!(matches!(consumer.recv().await, Next::Item(_)));
+
+    handle.cancel("too slow");
+
+    let Next::End(seen) = consumer.recv().await else {
+        panic!("expected the end");
+    };
+    assert!(
+        matches!(&seen.reason, Reason::Cancelled { reason, .. } if reason.as_str() == "too slow"),
+        "reader was told {}",
+        seen.reason
+    );
+    assert_eq!(seen.stats.undelivered, 2);
+    assert_eq!(consumer.termination().unwrap().reason.as_str(), "cancelled");
+    // The stream's own record is what the producer did, and never changes.
+    assert!(handle.terminated().await.reason.is_completed());
+}
+
+#[tokio::test]
+async fn cancel_that_discards_nothing_leaves_the_ending_alone() {
+    let (tx, mut rx, handle) = channel::<Chunk>(Limits::new(4, 100));
+    tx.try_send(Chunk::new(1)).unwrap();
+    tx.complete();
+    assert!(matches!(rx.recv().await, Next::Item(_)));
+
+    handle.cancel("nothing left to lose");
+
+    let Next::End(seen) = rx.recv().await else {
+        panic!("expected the end");
+    };
+    assert!(
+        seen.reason.is_completed(),
+        "reader was told {}",
+        seen.reason
+    );
+}
+
+#[tokio::test]
+async fn channel_mode_cancel_after_complete_is_reported_to_the_reader() {
+    let (tx, mut rx, handle) = channel::<Chunk>(Limits::new(4, 100));
+    tx.try_send(Chunk::new(1)).unwrap();
+    tx.complete();
+
+    handle.cancel("stop");
+
+    let Next::End(seen) = rx.recv().await else {
+        panic!("expected the end");
+    };
+    assert_eq!(seen.reason.as_str(), "cancelled");
+    assert!(handle.terminated().await.reason.is_completed());
 }

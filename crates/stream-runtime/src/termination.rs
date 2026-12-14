@@ -156,6 +156,13 @@ pub enum Next<T> {
     Item(T),
     /// The stream has ended and the buffer is empty.
     ///
+    /// The reason describes what this reader got. If
+    /// [`StreamHandle::cancel`](crate::StreamHandle::cancel) discarded unread
+    /// events after the producer had already finished, it is
+    /// [`Reason::Cancelled`] here, while
+    /// [`StreamHandle::terminated`](crate::StreamHandle::terminated) and the
+    /// finalizer still report how the producer ended.
+    ///
     /// The reason is final. `forced` and the counters may still change until
     /// [`StreamHandle::terminated`](crate::StreamHandle::terminated) resolves.
     End(Termination),
