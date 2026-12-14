@@ -12,12 +12,12 @@ Predictable streaming for Tokio services under slow consumers and disconnects.
 
 ## Install
 
-Not yet published to crates.io. Clone this repository and add path dependencies:
+Not yet published to crates.io. Depend on the Git repository:
 
 ```toml
 [dependencies]
-stream-runtime = { path = "../stream-runtime/crates/stream-runtime" }
-stream-runtime-axum = { path = "../stream-runtime/crates/stream-runtime-axum" }
+stream-runtime = { git = "https://github.com/saurabhjha443/stream-runtime" }
+stream-runtime-axum = { git = "https://github.com/saurabhjha443/stream-runtime" }
 ```
 
 ## Usage
