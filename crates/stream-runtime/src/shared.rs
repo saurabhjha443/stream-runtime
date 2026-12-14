@@ -191,8 +191,10 @@ impl<T: Event> Shared<T> {
                 let front = g.queue.front().map_or(seq, |e| e.seq);
                 let pos = usize::try_from(seq - front).expect("queue position fits usize");
                 let old_size = g.queue[pos].size;
-                let new_bytes = g.bytes - old_size + size;
-                if new_bytes <= self.limits.max_bytes {
+                // `checked_add`: with a very large `max_bytes` the sum can
+                // exceed `usize::MAX`, which must count as "does not fit".
+                let new_bytes = (g.bytes - old_size).checked_add(size);
+                if let Some(new_bytes) = new_bytes.filter(|n| *n <= self.limits.max_bytes) {
                     let entry = &mut g.queue[pos];
                     entry.size = size;
                     let old = std::mem::replace(&mut entry.item, item);
@@ -206,7 +208,9 @@ impl<T: Event> Shared<T> {
 
         if may_append
             && g.queue.len() < self.limits.max_messages
-            && g.bytes + size <= self.limits.max_bytes
+            // Subtracting cannot underflow (`bytes <= max_bytes` always),
+            // whereas `bytes + size` could overflow.
+            && size <= self.limits.max_bytes - g.bytes
         {
             let seq = g.next_seq;
             g.next_seq += 1;
