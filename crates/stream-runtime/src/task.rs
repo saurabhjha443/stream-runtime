@@ -109,9 +109,18 @@ enum Exit {
 
 /// Records `RuntimeDropped` if the stream task is dropped before it finishes,
 /// which happens when the Tokio runtime shuts down under us.
-struct TaskGuard<T: Event> {
+pub(crate) struct TaskGuard<T: Event> {
     shared: Arc<Shared<T>>,
     armed: bool,
+}
+
+impl<T: Event> TaskGuard<T> {
+    pub(crate) fn new(shared: Arc<Shared<T>>) -> Self {
+        Self {
+            shared,
+            armed: true,
+        }
+    }
 }
 
 impl<T: Event> Drop for TaskGuard<T> {
@@ -131,6 +140,9 @@ pub(crate) struct DriveArgs<T: Event> {
     pub(crate) grace: Duration,
     pub(crate) finalizer: Option<Finalizer>,
     pub(crate) finalizer_timeout: Duration,
+    /// Created before the task is spawned: Tokio can drop a task that never
+    /// ran, and the stream still needs its termination record then.
+    pub(crate) guard: TaskGuard<T>,
 }
 
 /// The body of the one task each managed stream owns.
@@ -146,11 +158,8 @@ where
         grace,
         finalizer,
         finalizer_timeout,
+        mut guard,
     } = args;
-    let mut guard = TaskGuard {
-        shared: shared.clone(),
-        armed: true,
-    };
 
     // 1. Race the producer against the two-stage cancel.
     let mut run = Box::pin(AssertUnwindSafe(producer).catch_unwind());

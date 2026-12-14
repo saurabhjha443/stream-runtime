@@ -84,6 +84,21 @@ impl Drop for Alive {
     }
 }
 
+#[test]
+fn runtime_dropped_before_the_task_ever_ran_still_publishes() {
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt = StreamRuntime::new();
+    // Spawn and drop the runtime without ever yielding to the new task.
+    let (_consumer, handle) =
+        tokio_rt.block_on(async { rt.stream::<Chunk>().spawn(|_tx| async move { Ok(()) }) });
+    drop(tokio_rt);
+    let t = handle.termination().expect("no termination was recorded");
+    assert!(matches!(t.reason, Reason::RuntimeDropped));
+}
+
 #[tokio::test(start_paused = true)]
 async fn panicking_event_destructor_during_shutdown_still_finalizes() {
     struct Bomb;
