@@ -1,7 +1,5 @@
 //! Regression tests for bugs found by adversarial testing.
 
-#![allow(dead_code, unused_imports)]
-
 mod common;
 
 use std::sync::Arc;
@@ -70,6 +68,71 @@ async fn panicking_destructor_at_hard_stop_still_runs_the_finalizer() {
     assert!(finalized.load(Ordering::SeqCst), "finalizer was skipped");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn try_send_is_never_full_while_there_is_room() {
+    let (tx, _rx, _handle) = channel::<Chunk>(Limits::new(1_000_000, 1 << 30));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let tx = tx.clone();
+            let refused = refused.clone();
+            tokio::spawn(async move {
+                for _ in 0..20_000 {
+                    if tx.try_send(Chunk::new(1)).is_err() {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(refused.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zero_grace_still_stops_children_before_the_finalizer() {
+    let rt = StreamRuntime::new();
+    for round in 0..200 {
+        let alive = Arc::new(AtomicUsize::new(0));
+        let at_finalizer = Arc::new(AtomicUsize::new(usize::MAX));
+        let (live, seen, check) = (alive.clone(), at_finalizer.clone(), alive.clone());
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let ready = started.clone();
+        let (consumer, handle) = rt
+            .stream::<Chunk>()
+            .grace(Duration::ZERO)
+            .finalizer(move |_t| async move {
+                seen.store(check.load(Ordering::SeqCst), Ordering::SeqCst)
+            })
+            .spawn(move |tx| async move {
+                for _ in 0..8 {
+                    let guard = Alive::new(live.clone());
+                    let ready = ready.clone();
+                    tx.spawn(async move {
+                        let _guard = guard;
+                        ready.add_permits(1);
+                        // Busy child: always scheduled, never finishes.
+                        loop {
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                }
+                std::future::pending::<()>().await;
+                Ok(())
+            });
+        started.acquire_many(8).await.unwrap().forget();
+        drop(consumer);
+        handle.terminated().await;
+        let left = at_finalizer.load(Ordering::SeqCst);
+        assert_eq!(
+            left, 0,
+            "round {round}: {left} children outlived the finalizer"
+        );
+    }
+}
+
 /// Counts how many are alive.
 struct Alive(Arc<AtomicUsize>);
 impl Alive {
@@ -130,4 +193,15 @@ async fn panicking_event_destructor_during_shutdown_still_finalizes() {
         Reason::Shutdown { .. }
     ));
     assert!(finalized.load(Ordering::SeqCst), "finalizer was skipped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_send_does_not_block_later_try_sends() {
+    let (tx, mut rx, _handle) = channel::<Chunk>(Limits::new(1, 100));
+    tx.try_send(Chunk::new(1)).unwrap();
+    // Give up on a blocked send, as a `timeout` or `select!` would.
+    let gave_up = tokio::time::timeout(Duration::from_millis(5), tx.send(Chunk::new(1))).await;
+    assert!(gave_up.is_err());
+    assert!(matches!(rx.recv().await, stream_runtime::Next::Item(_)));
+    tx.try_send(Chunk::new(1)).unwrap();
 }
