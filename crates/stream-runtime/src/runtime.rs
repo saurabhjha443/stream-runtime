@@ -72,6 +72,10 @@ impl StreamRuntime {
 
     /// The number of stream tasks still running (including those in grace or
     /// finalizing).
+    ///
+    /// A task exits just after publishing its termination, so this can still
+    /// count a stream for an instant after
+    /// [`terminated`](crate::StreamHandle::terminated) has returned.
     #[must_use]
     pub fn active_streams(&self) -> usize {
         self.inner.tracker.len()

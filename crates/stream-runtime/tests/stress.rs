@@ -172,9 +172,10 @@ async fn rapid_create_and_abandon_leaks_neither_tasks_nor_events() {
         assert!(!matches!(t.reason, Reason::RuntimeDropped));
     }
     assert_eq!(finalized.load(Ordering::SeqCst), STREAMS);
-    assert_eq!(rt.active_streams(), 0);
     drop(handles);
     assert_no_tasks_left().await;
+    // Checked after the tasks have exited: the count can trail `terminated()`.
+    assert_eq!(rt.active_streams(), 0);
     assert_eq!(live.load(Ordering::SeqCst), 0, "events leaked");
 }
 
