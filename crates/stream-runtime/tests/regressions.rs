@@ -27,6 +27,20 @@ async fn huge_byte_limit_does_not_overflow() {
     assert_eq!(handle.metrics().buffered_messages, 1);
 }
 
+#[tokio::test]
+async fn huge_grace_period_does_not_crash_the_stream_task() {
+    let rt = StreamRuntime::new();
+    let finalized = Arc::new(AtomicBool::new(false));
+    let flag = finalized.clone();
+    let (_consumer, handle) = rt
+        .stream::<Chunk>()
+        .grace(Duration::MAX)
+        .finalizer(move |_t| async move { flag.store(true, Ordering::SeqCst) })
+        .spawn(|_tx| async move { Ok(()) });
+    assert!(handle.terminated().await.reason.is_completed());
+    assert!(finalized.load(Ordering::SeqCst), "finalizer was skipped");
+}
+
 /// Panics when dropped, like a buggy guard held by a producer.
 struct PanicOnDrop;
 impl Drop for PanicOnDrop {

@@ -68,9 +68,9 @@ impl Children {
         handle
     }
 
-    /// Cancel, wait for the children until `deadline` or until `force` is
-    /// cancelled, then abort what is left.
-    async fn shutdown(&self, deadline: Instant, grace: Duration, force: &CancellationToken) {
+    /// Cancel, wait up to `remaining` for the children (or until `force` is
+    /// cancelled), then abort what is left.
+    async fn shutdown(&self, remaining: Duration, grace: Duration, force: &CancellationToken) {
         self.token.cancel();
         self.tracker.close();
         // `biased` checks the branches top to bottom, so a forced shutdown
@@ -79,7 +79,7 @@ impl Children {
             biased;
             () = force.cancelled() => false,
             () = self.tracker.wait() => true,
-            () = tokio::time::sleep_until(deadline) => false,
+            () = tokio::time::sleep(remaining) => false,
         };
         if finished {
             self.aborts
@@ -190,7 +190,10 @@ where
     // and shared by the producer and its children. After a normal finish the
     // children get a grace period starting now.
     let grace_start = shared.cancelled_at().unwrap_or_else(Instant::now);
-    children.shutdown(grace_start + grace, grace, &force).await;
+    // Subtract the time already used instead of computing `start + grace`,
+    // which overflows (and panics) for huge values such as `Duration::MAX`.
+    let remaining = grace.saturating_sub(grace_start.elapsed());
+    children.shutdown(remaining, grace, &force).await;
 
     // 4. Async cleanup, bounded by its own timeout; never changes the reason.
     shared.set_state(State::Finalizing);
