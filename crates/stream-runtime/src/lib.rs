@@ -115,6 +115,7 @@ mod handle;
 mod metrics;
 mod runtime;
 mod shared;
+mod sync;
 mod task;
 mod termination;
 

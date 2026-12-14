@@ -20,6 +20,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(stream_runtime_loom)"] }
 missing_docs = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
 

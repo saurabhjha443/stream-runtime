@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use crate::config::Limits;
 use crate::error::{CancelReason, SendError};
 use crate::event::{Delivery, Event};
 use crate::metrics::{State, StreamMetrics, StreamObserver};
+use crate::sync::{Mutex, MutexGuard, point};
 use crate::termination::{Reason, StreamId, StreamStats, Termination};
 
 /// Whether the library owns the producer task.
@@ -191,6 +192,7 @@ impl<T: Event> Shared<T> {
         if g.sends_closed {
             return Push::Rejected(SendError::Closed(item));
         }
+        point();
         if g.consumer_gone || g.discarded || self.cancel.is_cancelled() {
             return Push::Rejected(SendError::Cancelled(item));
         }
@@ -321,6 +323,7 @@ impl<T: Event> Shared<T> {
         // arrival order. The turn is held (as `_turn`) until this function
         // returns. `select!` gives up the wait if the stream is cancelled.
         // Declared before `_turn`, so it is dropped after the turn is given up.
+        point();
         let mut queued = Queued {
             shared: self,
             counted: false,
@@ -341,6 +344,7 @@ impl<T: Event> Shared<T> {
         loop {
             // Register interest before checking, so a pop between the check
             // and the await is not missed.
+            point();
             let mut notified = pin!(self.space.notified());
             notified.as_mut().enable();
 
@@ -370,6 +374,7 @@ impl<T: Event> Shared<T> {
             }
 
             queued.count();
+            point();
             waiting_since.get_or_insert_with(Instant::now);
             tokio::select! {
                 biased;
@@ -398,6 +403,7 @@ impl<T: Event> Shared<T> {
             }
             g.stats.delivered += 1;
             drop(g);
+            point();
             self.space.notify_one();
             return Poll::Ready(Some(entry.item));
         }
@@ -454,7 +460,9 @@ impl<T: Event> Shared<T> {
             }
             (g.waker.take(), std::mem::take(&mut g.queue))
         };
+        point();
         self.cancel.cancel();
+        point();
         self.space.notify_waiters();
         // Free memory now, at disconnect, not at the end of the grace period.
         // An event's destructor is user code: if it panics, the stream must
@@ -480,7 +488,9 @@ impl<T: Event> Shared<T> {
             }
             g.waker.take()
         };
+        point();
         self.space.notify_waiters();
+        point();
         self.space.notify_one();
         wake(waker);
         self.maybe_publish_channel();
