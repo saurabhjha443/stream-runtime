@@ -6,6 +6,7 @@
 //! observer callbacks), so a panic in user code cannot poison it.
 
 use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -82,6 +83,9 @@ struct Inner<T> {
     bytes: usize,
     /// Coalesce key -> sequence number of the queued event with that key.
     keys: HashMap<u64, u64>,
+    /// Senders that are waiting for their turn or for space. While this is
+    /// non-zero, `try_send` must not append, or it would overtake them.
+    waiting: usize,
     /// The single consumer's waker.
     waker: Option<Waker>,
     state: State,
@@ -136,6 +140,7 @@ impl<T: Event> Shared<T> {
                 next_seq: 0,
                 bytes: 0,
                 keys: HashMap::new(),
+                waiting: 0,
                 waker: None,
                 state: State::Running,
                 cause: None,
@@ -191,8 +196,10 @@ impl<T: Event> Shared<T> {
                 let front = g.queue.front().map_or(seq, |e| e.seq);
                 let pos = usize::try_from(seq - front).expect("queue position fits usize");
                 let old_size = g.queue[pos].size;
-                let new_bytes = g.bytes - old_size + size;
-                if new_bytes <= self.limits.max_bytes {
+                // `checked_add`: with a very large `max_bytes` the sum can
+                // exceed `usize::MAX`, which must count as "does not fit".
+                let new_bytes = (g.bytes - old_size).checked_add(size);
+                if let Some(new_bytes) = new_bytes.filter(|n| *n <= self.limits.max_bytes) {
                     let entry = &mut g.queue[pos];
                     entry.size = size;
                     let old = std::mem::replace(&mut entry.item, item);
@@ -206,7 +213,9 @@ impl<T: Event> Shared<T> {
 
         if may_append
             && g.queue.len() < self.limits.max_messages
-            && g.bytes + size <= self.limits.max_bytes
+            // Subtracting cannot underflow (`bytes <= max_bytes` always),
+            // whereas `bytes + size` could overflow.
+            && size <= self.limits.max_bytes - g.bytes
         {
             let seq = g.next_seq;
             g.next_seq += 1;
@@ -270,17 +279,16 @@ impl<T: Event> Shared<T> {
     }
 
     fn try_send_sized(&self, item: T, size: usize, key: Option<u64>) -> Result<(), SendError<T>> {
-        // Appending while another sender is blocked would overtake it.
-        let turn = self.admission.try_lock();
         let outcome = {
             let mut g = self.lock();
-            let o = self.try_push_locked(&mut g, item, size, key, turn.is_ok());
+            // Appending while another sender is waiting would overtake it.
+            let may_append = g.waiting == 0;
+            let o = self.try_push_locked(&mut g, item, size, key, may_append);
             if matches!(o, Push::NoSpace(_)) {
                 g.stats.rejected += 1;
             }
             o
         };
-        drop(turn);
         match outcome {
             Push::Pushed(waker) => {
                 wake(waker);
@@ -308,10 +316,21 @@ impl<T: Event> Shared<T> {
         // Waiting senders line up here; a Tokio mutex hands out turns in
         // arrival order. The turn is held (as `_turn`) until this function
         // returns. `select!` gives up the wait if the stream is cancelled.
-        let _turn = tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => return Err(self.rejection(item)),
-            turn = self.admission.lock() => turn,
+        // Declared before `_turn`, so it is dropped after the turn is given up.
+        let mut queued = Queued {
+            shared: self,
+            counted: false,
+        };
+        let _turn = match self.admission.try_lock() {
+            Ok(turn) => turn,
+            Err(_) => {
+                queued.count();
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Err(self.rejection(item)),
+                    turn = self.admission.lock() => turn,
+                }
+            }
         };
 
         let mut waiting_since: Option<Instant> = None;
@@ -346,6 +365,7 @@ impl<T: Event> Shared<T> {
                 Push::NoSpace(back) => item = back,
             }
 
+            queued.count();
             waiting_since.get_or_insert_with(Instant::now);
             tokio::select! {
                 biased;
@@ -425,7 +445,11 @@ impl<T: Event> Shared<T> {
         self.cancel.cancel();
         self.space.notify_waiters();
         // Free memory now, at disconnect, not at the end of the grace period.
-        drop(discarded);
+        // An event's destructor is user code: if it panics, the stream must
+        // still be woken and terminated.
+        if std::panic::catch_unwind(AssertUnwindSafe(move || drop(discarded))).is_err() {
+            tracing::warn!(stream = %self.id, "destructor of a discarded event panicked");
+        }
         wake(waker);
         self.maybe_publish_channel();
     }
@@ -532,6 +556,30 @@ impl<T: Event> Shared<T> {
             coalesced: g.stats.coalesced,
             rejected: g.stats.rejected,
             blocked_time: g.stats.blocked,
+        }
+    }
+}
+
+/// Counts one sender in `Inner::waiting` until dropped. Using `Drop` means the
+/// count is also released if the caller abandons the `send` future.
+struct Queued<'a, T: Event> {
+    shared: &'a Shared<T>,
+    counted: bool,
+}
+
+impl<T: Event> Queued<'_, T> {
+    fn count(&mut self) {
+        if !self.counted {
+            self.counted = true;
+            self.shared.lock().waiting += 1;
+        }
+    }
+}
+
+impl<T: Event> Drop for Queued<'_, T> {
+    fn drop(&mut self) {
+        if self.counted {
+            self.shared.lock().waiting -= 1;
         }
     }
 }

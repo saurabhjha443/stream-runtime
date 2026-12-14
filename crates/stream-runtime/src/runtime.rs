@@ -17,7 +17,7 @@ use crate::event::Event;
 use crate::handle::StreamHandle;
 use crate::metrics::{NoopObserver, StreamObserver};
 use crate::shared::{Mode, Shared};
-use crate::task::{Children, DriveArgs, Finalizer, drive};
+use crate::task::{Children, DriveArgs, Finalizer, TaskGuard, drive};
 use crate::termination::{StreamId, Termination};
 
 struct RtInner {
@@ -291,6 +291,7 @@ impl<T: Event> StreamBuilder<'_, T> {
             grace: self.config.grace,
             finalizer: self.finalizer,
             finalizer_timeout: self.config.finalizer_timeout,
+            guard: TaskGuard::new(shared.clone()),
         };
         // The closure is called inside the task so a panic while building the
         // producer future is caught like any other producer panic.
