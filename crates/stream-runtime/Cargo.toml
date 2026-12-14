@@ -19,6 +19,10 @@ futures-core.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
 
+# Model checking only: see `tests/loom.rs`. Not built in normal builds.
+[target.'cfg(stream_runtime_loom)'.dependencies]
+loom = { version = "0.7", features = ["futures"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
 futures-util = { version = "0.3", features = ["std"] }
