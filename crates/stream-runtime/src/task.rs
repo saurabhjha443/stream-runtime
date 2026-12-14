@@ -157,6 +157,15 @@ where
     };
 
     // 2. Record the first cause and close the send side.
+    //
+    // A runtime shutdown cancels the token directly, so nobody has written
+    // down why yet. Do that before looking at how the producer exited, or a
+    // well-behaved producer that returns `Ok(())` as soon as it sees the
+    // cancel signal would be recorded as `Completed`. This is a no-op for the
+    // reason if the consumer or a handle already recorded one.
+    if shared.cancel.is_cancelled() {
+        shared.cancel_with(Cause::Shutdown);
+    }
     let forced = matches!(exit, Exit::HardStopped);
     let cause = match exit {
         Exit::Returned(Ok(Ok(()))) => Some(Cause::Completed),

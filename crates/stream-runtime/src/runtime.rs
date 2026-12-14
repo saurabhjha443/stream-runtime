@@ -52,7 +52,6 @@ impl StreamRuntime {
     }
 
     /// Configure defaults and an observer.
-    #[must_use]
     pub fn builder() -> RuntimeBuilder {
         RuntimeBuilder {
             defaults: StreamConfig::default(),
@@ -62,7 +61,6 @@ impl StreamRuntime {
 
     /// Starts building a stream of `T`. Finish with
     /// [`StreamBuilder::spawn`].
-    #[must_use]
     pub fn stream<T: Event>(&self) -> StreamBuilder<'_, T> {
         StreamBuilder {
             rt: self,

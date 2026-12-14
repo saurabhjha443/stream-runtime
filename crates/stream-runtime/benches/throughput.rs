@@ -11,7 +11,7 @@ use stream_runtime::{Delivery, Event, Limits, StreamRuntime, channel};
 const PAYLOAD: usize = 32;
 
 #[derive(Clone)]
-struct Progress(u32);
+struct Progress(#[allow(dead_code)] u32);
 
 impl Event for Progress {
     fn size(&self) -> usize {
