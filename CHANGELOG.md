@@ -5,9 +5,9 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Before 1.0, a minor release may
 change the API.
 
-## [Unreleased]
+## [0.1.0] - 2026-12-15
 
-First release, 0.1.0, not yet published.
+First release.
 
 ### Added
 
