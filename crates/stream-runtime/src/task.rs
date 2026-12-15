@@ -78,11 +78,17 @@ impl Children {
         self.tracker.close();
         // `biased` checks the branches top to bottom, so a forced shutdown
         // wins over waiting.
-        let finished = tokio::select! {
-            biased;
-            () = force.cancelled() => false,
-            () = self.tracker.wait() => true,
-            () = tokio::time::sleep(remaining) => false,
+        let finished = if remaining.is_zero() {
+            // Nothing to wait for. `sleep(ZERO)` is not free: it completes at
+            // the next timer tick, about 15 ms on Windows.
+            !force.is_cancelled() && self.tracker.wait().now_or_never().is_some()
+        } else {
+            tokio::select! {
+                biased;
+                () = force.cancelled() => false,
+                () = self.tracker.wait() => true,
+                () = tokio::time::sleep(remaining) => false,
+            }
         };
         if finished {
             self.aborts

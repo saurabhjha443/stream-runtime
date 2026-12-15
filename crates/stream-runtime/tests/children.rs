@@ -85,3 +85,30 @@ async fn children_share_the_producers_grace_period() {
         started.elapsed()
     );
 }
+
+/// With nothing to wait for, stopping a child must not wait for a timer tick.
+/// Windows timers tick about every 15 ms, so the median over many tries tells
+/// a wait for the tick (15 ms) from none (well under 1 ms).
+#[tokio::test]
+async fn aborting_a_child_with_zero_grace_does_not_wait_for_a_timer_tick() {
+    let rt = StreamRuntime::new();
+    let mut micros = Vec::new();
+    for _ in 0..25 {
+        let (consumer, handle) =
+            rt.stream::<Chunk>()
+                .grace(Duration::ZERO)
+                .spawn(|tx| async move {
+                    tx.spawn(std::future::pending::<()>());
+                    std::future::pending::<()>().await;
+                    Ok(())
+                });
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let started = std::time::Instant::now();
+        drop(consumer);
+        handle.terminated().await;
+        micros.push(started.elapsed().as_micros());
+    }
+    micros.sort_unstable();
+    let median = micros[micros.len() / 2];
+    assert!(median < 5_000, "median stop time was {median} us");
+}
