@@ -267,3 +267,57 @@ async fn channel_mode_cancel_after_complete_is_reported_to_the_reader() {
     assert_eq!(seen.reason.as_str(), "cancelled");
     assert!(handle.terminated().await.reason.is_completed());
 }
+
+/// Takes a while to drop, like a child that holds a connection.
+struct SlowDrop(Arc<AtomicUsize>);
+impl Drop for SlowDrop {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(50));
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// With a zero grace period the children are aborted at once, but dropping
+/// them takes time, and the finalizer must still wait for that. Several slow
+/// children keep more than one worker busy, so the stream task itself can run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finalizer_waits_for_aborted_children_to_finish_dropping_even_with_zero_grace() {
+    const CHILDREN: usize = 3;
+    let rt = StreamRuntime::new();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(AtomicUsize::new(usize::MAX));
+    let (counter, sink) = (dropped.clone(), seen.clone());
+    let started = Arc::new(tokio::sync::Semaphore::new(0));
+    let ready = started.clone();
+    let source = dropped.clone();
+    let (consumer, handle) = rt
+        .stream::<Chunk>()
+        .grace(Duration::ZERO)
+        .finalizer(
+            move |_t| async move { sink.store(counter.load(Ordering::SeqCst), Ordering::SeqCst) },
+        )
+        .spawn(move |tx| async move {
+            for _ in 0..CHILDREN {
+                let (guard, ready) = (SlowDrop(source.clone()), ready.clone());
+                tx.spawn(async move {
+                    let _guard = guard;
+                    ready.add_permits(1);
+                    std::future::pending::<()>().await;
+                });
+            }
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+    started
+        .acquire_many(CHILDREN as u32)
+        .await
+        .unwrap()
+        .forget();
+    drop(consumer);
+    handle.terminated().await;
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        CHILDREN,
+        "the finalizer ran before the aborted children had finished dropping"
+    );
+}

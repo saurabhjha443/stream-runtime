@@ -23,6 +23,9 @@ use crate::termination::Termination;
 pub(crate) type Finalizer =
     Box<dyn FnOnce(Termination) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
+/// The shortest time to wait for aborted children to be dropped.
+const ABORT_WAIT_FLOOR: Duration = Duration::from_secs(1);
+
 /// Child tasks started through `Emitter::spawn`.
 pub(crate) struct Children {
     tracker: TaskTracker,
@@ -97,8 +100,12 @@ impl Children {
             h.abort();
         }
         // Aborted tasks finish at their next poll. A child stuck in blocking
-        // code cannot be interrupted, so do not wait on it forever.
-        let _ = tokio::time::timeout(grace, self.tracker.wait()).await;
+        // code cannot be interrupted, so do not wait on it forever. The wait
+        // ends as soon as the last child is gone, so the floor costs nothing
+        // in the normal case; without it a zero grace period would let the
+        // finalizer run while aborted children were still being dropped.
+        let wait = grace.max(ABORT_WAIT_FLOOR);
+        let _ = tokio::time::timeout(wait, self.tracker.wait()).await;
     }
 }
 
