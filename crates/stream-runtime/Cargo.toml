@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/stream-runtime"
+readme = "../../README.md"
 keywords = ["stream", "backpressure", "tokio", "sse", "cancellation"]
 categories = ["asynchronous", "concurrency"]
 
@@ -20,7 +23,7 @@ tracing.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 futures-util = { version = "0.3", features = ["std"] }
 proptest = "1"
-criterion = { version = "0.8", features = ["async_tokio"] }
+criterion = { version = "0.7", features = ["async_tokio"] }
 
 [[bench]]
 name = "throughput"
