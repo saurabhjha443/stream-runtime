@@ -140,7 +140,9 @@ impl<T: Event> Shared<T> {
     ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
-                queue: VecDeque::with_capacity(limits.max_messages.min(64)),
+                // Starts empty: an idle stream costs no buffer memory, and the
+                // queue grows as events arrive.
+                queue: VecDeque::new(),
                 next_seq: 0,
                 bytes: 0,
                 keys: HashMap::new(),
