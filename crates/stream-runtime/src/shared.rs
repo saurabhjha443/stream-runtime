@@ -321,10 +321,34 @@ impl<T: Event> Shared<T> {
         size: usize,
         key: Option<u64>,
     ) -> Result<(), SendError<T>> {
-        // Waiting senders line up here; a Tokio mutex hands out turns in
-        // arrival order. The turn is held (as `_turn`) until this function
-        // returns. `select!` gives up the wait if the stream is cancelled.
-        // Declared before `_turn`, so it is dropped after the turn is given up.
+        // Fast path: if no sender is waiting there is nobody to be fair to,
+        // so try the push first and skip the admission lock and the waiter.
+        {
+            let mut g = self.lock();
+            if g.waiting == 0 {
+                match self.try_push_locked(&mut g, item, size, key, true) {
+                    Push::Pushed(waker) => {
+                        drop(g);
+                        wake(waker);
+                        return Ok(());
+                    }
+                    Push::Coalesced(old) => {
+                        drop(g);
+                        drop(old);
+                        self.observer.event_coalesced(self.id);
+                        return Ok(());
+                    }
+                    Push::Rejected(e) => return Err(e),
+                    Push::NoSpace(back) => item = back,
+                }
+            }
+        }
+
+        // Slow path. Waiting senders line up here; a Tokio mutex hands out
+        // turns in arrival order. The turn is held (as `_turn`) until this
+        // function returns. `select!` gives up the wait if the stream is
+        // cancelled. `queued` is declared before `_turn`, so it is dropped
+        // after the turn is given up.
         point();
         let mut queued = Queued {
             shared: self,
@@ -356,6 +380,12 @@ impl<T: Event> Shared<T> {
                 if let (Push::Pushed(_) | Push::Coalesced(_), Some(since)) = (&o, waiting_since) {
                     g.stats.blocked += since.elapsed();
                 }
+                if matches!(o, Push::NoSpace(_)) {
+                    // Counted in the same critical section as the failed push.
+                    // A receiver only rings the bell when someone is counted,
+                    // so counting later could miss the wake-up for good.
+                    queued.count_locked(&mut g);
+                }
                 o
             };
 
@@ -375,7 +405,6 @@ impl<T: Event> Shared<T> {
                 Push::NoSpace(back) => item = back,
             }
 
-            queued.count();
             point();
             waiting_since.get_or_insert_with(Instant::now);
             tokio::select! {
@@ -404,9 +433,15 @@ impl<T: Event> Shared<T> {
                 }
             }
             g.stats.delivered += 1;
+            // Ring the bell only if a sender is counted as waiting. Senders
+            // count themselves under this lock in the same step in which they
+            // find the buffer full, so none can be missed.
+            let senders_waiting = g.waiting > 0;
             drop(g);
-            point();
-            self.space.notify_one();
+            if senders_waiting {
+                point();
+                self.space.notify_one();
+            }
             return Poll::Ready(Some(entry.item));
         }
         if g.sends_closed || g.discarded {
@@ -622,6 +657,14 @@ impl<T: Event> Queued<'_, T> {
         if !self.counted {
             self.counted = true;
             self.shared.lock().waiting += 1;
+        }
+    }
+
+    /// Like `count`, for a caller that already holds the lock.
+    fn count_locked(&mut self, g: &mut Inner<T>) {
+        if !self.counted {
+            self.counted = true;
+            g.waiting += 1;
         }
     }
 }
