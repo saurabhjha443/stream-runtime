@@ -67,7 +67,7 @@ After a client disconnect the producer is dropped at once even without it (see `
 
 ## What we measured
 
-From our own benchmark against a hand-written Tokio `mpsc` setup. One machine (Windows 11, AMD Ryzen 5 5500U), release build, one producer and one consumer. Treat the numbers as indicative, not as a guarantee.
+Measured on a single machine with our own benchmark harness, against a hand-written Tokio `mpsc` setup: release build, one producer and one consumer. Treat the numbers as indicative, not as a guarantee.
 
 | | Tokio `mpsc` | stream-runtime |
 |---|---|---|
