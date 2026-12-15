@@ -44,8 +44,9 @@ impl Default for StreamRuntime {
 }
 
 impl StreamRuntime {
-    /// A runtime with default limits (256 events, 1 MiB), a 2 s grace period,
-    /// a 5 s finalizer timeout and no observer.
+    /// A runtime with default limits (256 events, 1 MiB), a 2 s grace period
+    /// (zero after a consumer disconnect), a 5 s finalizer timeout and no
+    /// observer.
     #[must_use]
     pub fn new() -> Self {
         Self::builder().build()
@@ -165,9 +166,18 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Default time between the cancel signal and the hard stop.
+    /// Default time between the cancel signal and the hard stop, for explicit
+    /// cancel and shutdown. A dropped consumer uses
+    /// [`disconnect_grace`](Self::disconnect_grace) instead.
     pub fn grace(mut self, grace: Duration) -> Self {
         self.defaults.grace = grace;
+        self
+    }
+
+    /// Default grace period when the consumer is dropped. See
+    /// [`StreamBuilder::disconnect_grace`].
+    pub fn disconnect_grace(mut self, grace: Duration) -> Self {
+        self.defaults.disconnect_grace = grace;
         self
     }
 
@@ -229,9 +239,27 @@ impl<T: Event> StreamBuilder<'_, T> {
     }
 
     /// Time between the cancel signal and the hard stop that drops the
-    /// producer future.
+    /// producer future, for explicit cancel and shutdown. A dropped consumer
+    /// uses [`disconnect_grace`](Self::disconnect_grace) instead.
     pub fn grace(mut self, grace: Duration) -> Self {
         self.config.grace = grace;
+        self
+    }
+
+    /// Grace period used when the stream ends because the consumer was
+    /// dropped, for example on an HTTP disconnect. Defaults to zero.
+    ///
+    /// At zero the producer is polled once more and then dropped, and its
+    /// child tasks are aborted. Destructors and the finalizer still run, but
+    /// an `.await` the producer makes after seeing the cancellation does not
+    /// finish. Set a non-zero value if the producer has to do async cleanup
+    /// itself.
+    ///
+    /// The first recorded cause decides which grace period applies: after an
+    /// explicit cancel or a shutdown, [`grace`](Self::grace) still applies
+    /// even if the consumer is dropped too.
+    pub fn disconnect_grace(mut self, grace: Duration) -> Self {
+        self.config.disconnect_grace = grace;
         self
     }
 
@@ -289,6 +317,7 @@ impl<T: Event> StreamBuilder<'_, T> {
             children,
             force,
             grace: self.config.grace,
+            disconnect_grace: self.config.disconnect_grace,
             finalizer: self.finalizer,
             finalizer_timeout: self.config.finalizer_timeout,
             guard: TaskGuard::new(shared.clone()),

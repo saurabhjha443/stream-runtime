@@ -45,6 +45,27 @@ let app: Router = Router::new()
     .with_state(StreamRuntime::new());
 ```
 
+## Cancellation
+
+Wrap every slow wait in `run_until_cancelled`, so that a producer stops as
+soon as its stream is cancelled:
+
+```rust,no_run
+# async fn next_token() -> Option<String> { None }
+# let runtime = stream_runtime::StreamRuntime::new();
+let (consumer, handle) = runtime.stream::<String>().spawn(|tx| async move {
+    while let Some(Some(token)) = tx.run_until_cancelled(next_token()).await {
+        tx.send(token).await?;
+    }
+    Ok(())
+});
+```
+
+A producer that ignores cancellation is dropped: at once when the consumer
+disconnects, and after a 2 s grace period on explicit cancel or shutdown. Set
+`disconnect_grace` if a producer needs time for async cleanup after a
+disconnect.
+
 ## Documentation
 
 Guarantees and their limits are described in the API docs:

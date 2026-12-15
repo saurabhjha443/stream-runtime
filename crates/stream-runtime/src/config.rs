@@ -60,11 +60,14 @@ impl Default for Limits {
 pub(crate) struct StreamConfig {
     pub(crate) limits: Limits,
     pub(crate) grace: Duration,
+    pub(crate) disconnect_grace: Duration,
     pub(crate) finalizer_timeout: Duration,
 }
 
 impl StreamConfig {
     pub(crate) const DEFAULT_GRACE: Duration = Duration::from_secs(2);
+    /// Nobody is listening after a disconnect, so do not wait by default.
+    pub(crate) const DEFAULT_DISCONNECT_GRACE: Duration = Duration::ZERO;
     pub(crate) const DEFAULT_FINALIZER_TIMEOUT: Duration = Duration::from_secs(5);
 }
 
@@ -73,6 +76,7 @@ impl Default for StreamConfig {
         Self {
             limits: Limits::default(),
             grace: Self::DEFAULT_GRACE,
+            disconnect_grace: Self::DEFAULT_DISCONNECT_GRACE,
             finalizer_timeout: Self::DEFAULT_FINALIZER_TIMEOUT,
         }
     }

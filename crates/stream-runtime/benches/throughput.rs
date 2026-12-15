@@ -2,6 +2,9 @@
 //!
 //! Run with `cargo bench -p stream-runtime`.
 
+// The `criterion_group!` macro generates a function without docs.
+#![allow(missing_docs)]
+
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};

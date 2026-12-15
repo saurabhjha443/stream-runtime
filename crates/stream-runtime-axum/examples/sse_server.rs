@@ -23,7 +23,9 @@ async fn count(State(runtime): State<StreamRuntime>) -> impl IntoResponse {
         .spawn(|tx| async move {
             for n in 1..=20 {
                 tx.send(n.to_string()).await?;
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                // Stops at once if the client leaves or the stream is cancelled.
+                tx.run_until_cancelled(tokio::time::sleep(Duration::from_millis(500)))
+                    .await;
             }
             Ok(())
         });

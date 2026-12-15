@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use crate::config::Limits;
 use crate::error::{CancelReason, SendError};
 use crate::event::{Delivery, Event};
 use crate::metrics::{State, StreamMetrics, StreamObserver};
+use crate::sync::{Mutex, MutexGuard, point};
 use crate::termination::{Reason, StreamId, StreamStats, Termination};
 
 /// Whether the library owns the producer task.
@@ -139,7 +140,9 @@ impl<T: Event> Shared<T> {
     ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
-                queue: VecDeque::with_capacity(limits.max_messages.min(64)),
+                // Starts empty: an idle stream costs no buffer memory, and the
+                // queue grows as events arrive.
+                queue: VecDeque::new(),
                 next_seq: 0,
                 bytes: 0,
                 keys: HashMap::new(),
@@ -191,6 +194,7 @@ impl<T: Event> Shared<T> {
         if g.sends_closed {
             return Push::Rejected(SendError::Closed(item));
         }
+        point();
         if g.consumer_gone || g.discarded || self.cancel.is_cancelled() {
             return Push::Rejected(SendError::Cancelled(item));
         }
@@ -317,10 +321,35 @@ impl<T: Event> Shared<T> {
         size: usize,
         key: Option<u64>,
     ) -> Result<(), SendError<T>> {
-        // Waiting senders line up here; a Tokio mutex hands out turns in
-        // arrival order. The turn is held (as `_turn`) until this function
-        // returns. `select!` gives up the wait if the stream is cancelled.
-        // Declared before `_turn`, so it is dropped after the turn is given up.
+        // Fast path: if no sender is waiting there is nobody to be fair to,
+        // so try the push first and skip the admission lock and the waiter.
+        {
+            let mut g = self.lock();
+            if g.waiting == 0 {
+                match self.try_push_locked(&mut g, item, size, key, true) {
+                    Push::Pushed(waker) => {
+                        drop(g);
+                        wake(waker);
+                        return Ok(());
+                    }
+                    Push::Coalesced(old) => {
+                        drop(g);
+                        drop(old);
+                        self.observer.event_coalesced(self.id);
+                        return Ok(());
+                    }
+                    Push::Rejected(e) => return Err(e),
+                    Push::NoSpace(back) => item = back,
+                }
+            }
+        }
+
+        // Slow path. Waiting senders line up here; a Tokio mutex hands out
+        // turns in arrival order. The turn is held (as `_turn`) until this
+        // function returns. `select!` gives up the wait if the stream is
+        // cancelled. `queued` is declared before `_turn`, so it is dropped
+        // after the turn is given up.
+        point();
         let mut queued = Queued {
             shared: self,
             counted: false,
@@ -341,6 +370,7 @@ impl<T: Event> Shared<T> {
         loop {
             // Register interest before checking, so a pop between the check
             // and the await is not missed.
+            point();
             let mut notified = pin!(self.space.notified());
             notified.as_mut().enable();
 
@@ -349,6 +379,12 @@ impl<T: Event> Shared<T> {
                 let o = self.try_push_locked(&mut g, item, size, key, true);
                 if let (Push::Pushed(_) | Push::Coalesced(_), Some(since)) = (&o, waiting_since) {
                     g.stats.blocked += since.elapsed();
+                }
+                if matches!(o, Push::NoSpace(_)) {
+                    // Counted in the same critical section as the failed push.
+                    // A receiver only rings the bell when someone is counted,
+                    // so counting later could miss the wake-up for good.
+                    queued.count_locked(&mut g);
                 }
                 o
             };
@@ -369,7 +405,7 @@ impl<T: Event> Shared<T> {
                 Push::NoSpace(back) => item = back,
             }
 
-            queued.count();
+            point();
             waiting_since.get_or_insert_with(Instant::now);
             tokio::select! {
                 biased;
@@ -397,8 +433,15 @@ impl<T: Event> Shared<T> {
                 }
             }
             g.stats.delivered += 1;
+            // Ring the bell only if a sender is counted as waiting. Senders
+            // count themselves under this lock in the same step in which they
+            // find the buffer full, so none can be missed.
+            let senders_waiting = g.waiting > 0;
             drop(g);
-            self.space.notify_one();
+            if senders_waiting {
+                point();
+                self.space.notify_one();
+            }
             return Poll::Ready(Some(entry.item));
         }
         if g.sends_closed || g.discarded {
@@ -454,7 +497,9 @@ impl<T: Event> Shared<T> {
             }
             (g.waker.take(), std::mem::take(&mut g.queue))
         };
+        point();
         self.cancel.cancel();
+        point();
         self.space.notify_waiters();
         // Free memory now, at disconnect, not at the end of the grace period.
         // An event's destructor is user code: if it panics, the stream must
@@ -480,7 +525,9 @@ impl<T: Event> Shared<T> {
             }
             g.waker.take()
         };
+        point();
         self.space.notify_waiters();
+        point();
         self.space.notify_one();
         wake(waker);
         self.maybe_publish_channel();
@@ -488,6 +535,14 @@ impl<T: Event> Shared<T> {
 
     pub(crate) fn cancelled_at(&self) -> Option<tokio::time::Instant> {
         self.lock().cancelled_at
+    }
+
+    /// The grace period that applies, given why the stream is stopping.
+    pub(crate) fn grace_for_cause(&self, grace: Duration, disconnect: Duration) -> Duration {
+        match self.lock().cause {
+            Some(Cause::ConsumerDropped) => disconnect,
+            _ => grace,
+        }
     }
 
     pub(crate) fn set_state(&self, state: State) {
@@ -602,6 +657,14 @@ impl<T: Event> Queued<'_, T> {
         if !self.counted {
             self.counted = true;
             self.shared.lock().waiting += 1;
+        }
+    }
+
+    /// Like `count`, for a caller that already holds the lock.
+    fn count_locked(&mut self, g: &mut Inner<T>) {
+        if !self.counted {
+            self.counted = true;
+            g.waiting += 1;
         }
     }
 }

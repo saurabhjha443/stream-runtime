@@ -77,7 +77,12 @@ fn endless_app(runtime: StreamRuntime, handles: mpsc::UnboundedSender<StreamHand
                         .spawn(|tx| async move {
                             loop {
                                 tx.send("tick".to_string()).await?;
-                                tokio::time::sleep(Duration::from_millis(5)).await;
+                                // Watching the cancel here lets the producer
+                                // return by itself rather than be dropped.
+                                tx.run_until_cancelled(tokio::time::sleep(Duration::from_millis(
+                                    5,
+                                )))
+                                .await;
                             }
                         });
                 handles.send(handle).unwrap();
