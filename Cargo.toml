@@ -8,7 +8,6 @@ edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
 repository = "https://github.com/saurabhjha443/stream-runtime"
-publish = false
 
 [workspace.dependencies]
 stream-runtime = { path = "crates/stream-runtime", version = "0.1.0" }
